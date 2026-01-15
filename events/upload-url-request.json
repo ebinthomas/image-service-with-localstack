@@ -1,0 +1,16 @@
+{
+  "body": "{\"user_id\": \"user-123\", \"filename\": \"test-photo.jpg\", \"content_type\": \"image/jpeg\", \"file_size\": 1048576, \"tags\": [\"nature\", \"landscape\"], \"description\": \"A beautiful landscape\"}",
+  "isBase64Encoded": false,
+  "httpMethod": "POST",
+  "path": "/images/upload-url",
+  "pathParameters": null,
+  "queryStringParameters": null,
+  "headers": {
+    "Content-Type": "application/json"
+  },
+  "requestContext": {
+    "httpMethod": "POST",
+    "path": "/images/upload-url"
+  }
+}
+

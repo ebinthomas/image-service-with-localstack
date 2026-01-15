@@ -1,0 +1,16 @@
+{
+  "body": null,
+  "isBase64Encoded": false,
+  "httpMethod": "GET",
+  "path": "/images/test-image-id",
+  "pathParameters": {
+    "image_id": "test-image-id"
+  },
+  "queryStringParameters": null,
+  "headers": {},
+  "requestContext": {
+    "httpMethod": "GET",
+    "path": "/images/{image_id}"
+  }
+}
+

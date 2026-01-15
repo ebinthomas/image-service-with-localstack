@@ -1,0 +1,484 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Image Service API - Serverless image upload and storage service
+  with presigned URL uploads, CDN delivery, and automatic cleanup.
+
+Parameters:
+  Environment:                                                                                              
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Deployment environment
+
+  EnableCDN:
+    Type: String
+    Default: "true"
+    AllowedValues:
+      - "true"
+      - "false"
+    Description: Enable CloudFront CDN for image delivery
+
+Conditions:
+  IsCDNEnabled: !Equals [!Ref EnableCDN, "true"]
+  IsProd: !Equals [!Ref Environment, "prod"]
+
+Globals:
+  Function:
+    Timeout: 30
+    MemorySize: 256
+    Runtime: python3.12
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        S3_BUCKET_NAME: !Ref ImageBucket
+        DYNAMODB_TABLE_NAME: !Ref ImageMetadataTable
+        CDN_DOMAIN: !If [IsCDNEnabled, !GetAtt CloudFrontDistribution.DomainName, ""]
+        ENVIRONMENT: !Ref Environment
+        AWS_ENDPOINT_URL: ""
+        LOCALSTACK_REGION: "ap-south-1"
+    Tracing: Active
+
+Resources:
+  # ============================================================================
+  # S3 Bucket for Image Storage
+  # ============================================================================
+  ImageBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-images-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - "*"
+            AllowedMethods:
+              - GET
+              - PUT
+              - POST
+              - HEAD
+            AllowedOrigins:
+              - "*"
+            MaxAge: 3000
+            ExposedHeaders:
+              - ETag
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteIncompleteMultipartUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # S3 Bucket Policy for CloudFront OAC
+  ImageBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: IsCDNEnabled
+    Properties:
+      Bucket: !Ref ImageBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontOAC
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${ImageBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution}"
+
+  # ============================================================================
+  # DynamoDB Table for Image Metadata
+  # ============================================================================
+  ImageMetadataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-metadata"
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: image_id
+          AttributeType: S
+        - AttributeName: user_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: image_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: UserIdIndex
+          KeySchema:
+            - AttributeName: user_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: !If [IsProd, true, false]
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+
+  # ============================================================================
+  # CloudFront CDN
+  # ============================================================================
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Condition: IsCDNEnabled
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${AWS::StackName}-oac"
+        Description: OAC for Image Service S3 bucket
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: IsCDNEnabled
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "Image Service CDN - ${Environment}"
+        DefaultRootObject: ""
+        HttpVersion: http2and3
+        PriceClass: !If [IsProd, PriceClass_All, PriceClass_100]
+        
+        Origins:
+          - Id: S3Origin
+            DomainName: !GetAtt ImageBucket.RegionalDomainName
+            OriginAccessControlId: !Ref CloudFrontOAC
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+        
+        DefaultCacheBehavior:
+          TargetOriginId: S3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          CachePolicyId: !Ref ImageCachePolicy
+          ResponseHeadersPolicyId: !Ref SecurityHeadersPolicy
+          
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 404
+            ResponsePagePath: ""
+            ErrorCachingMinTTL: 60
+          - ErrorCode: 404
+            ResponseCode: 404
+            ResponsePagePath: ""
+            ErrorCachingMinTTL: 60
+        
+        Tags:
+          - Key: Environment
+            Value: !Ref Environment
+
+  ImageCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Condition: IsCDNEnabled
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub "${AWS::StackName}-image-cache-policy"
+        DefaultTTL: 86400        # 1 day
+        MaxTTL: 31536000         # 1 year
+        MinTTL: 3600             # 1 hour
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingGzip: true
+          EnableAcceptEncodingBrotli: true
+          HeadersConfig:
+            HeaderBehavior: none
+          CookiesConfig:
+            CookieBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: whitelist
+            QueryStrings:
+              - response-content-disposition
+
+  SecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Condition: IsCDNEnabled
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub "${AWS::StackName}-security-headers"
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: true
+            Override: true
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+        CorsConfig:
+          AccessControlAllowOrigins:
+            Items:
+              - "*"
+          AccessControlAllowMethods:
+            Items:
+              - GET
+              - HEAD
+          AccessControlAllowHeaders:
+            Items:
+              - "*"
+          AccessControlAllowCredentials: false
+          OriginOverride: true
+
+  # ============================================================================
+  # API Gateway
+  # ============================================================================
+  ImageServiceApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      Name: !Sub "${AWS::StackName}-api"
+      StageName: !Ref Environment
+      Description: Image Service REST API
+      Cors:
+        AllowMethods: "'GET,POST,DELETE,OPTIONS'"
+        AllowHeaders: "'Content-Type,Authorization,X-Amz-Date,X-Api-Key'"
+        AllowOrigin: "'*'"
+      TracingEnabled: true
+      Tags:
+        Environment: !Ref Environment
+
+  # ============================================================================
+  # Lambda Functions
+  # ============================================================================
+  
+  # Get Presigned Upload URL
+  GetUploadUrlFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-get-upload-url"
+      Description: Generate presigned URL for direct S3 upload
+      CodeUri: src/
+      Handler: handlers.get_upload_url.handler
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref ImageBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ImageMetadataTable
+      Events:
+        GetUploadUrl:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ImageServiceApi
+            Path: /images/upload-url
+            Method: POST
+      Tags:
+        Environment: !Ref Environment
+
+  # Confirm Upload (S3 Event Trigger)
+  ConfirmUploadFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-confirm-upload"
+      Description: Handle S3 upload events to confirm image uploads
+      CodeUri: src/
+      Handler: handlers.confirm_upload.handler
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ImageMetadataTable
+        - S3ReadPolicy:
+            BucketName: !Ref ImageBucket
+      Events:
+        S3Upload:
+          Type: S3
+          Properties:
+            Bucket: !Ref ImageBucket
+            Events: s3:ObjectCreated:*
+      Tags:
+        Environment: !Ref Environment
+
+  # List Images
+  ListImagesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-list-images"
+      Description: List images with filtering support
+      CodeUri: src/
+      Handler: handlers.list_images.handler
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref ImageMetadataTable
+      Events:
+        ListImages:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ImageServiceApi
+            Path: /images
+            Method: GET
+      Tags:
+        Environment: !Ref Environment
+
+  # Get Image (JSON response with metadata and URL)
+  GetImageFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-get-image"
+      Description: Get image metadata and URL
+      CodeUri: src/
+      Handler: handlers.get_image.handler
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ImageBucket
+        - DynamoDBReadPolicy:
+            TableName: !Ref ImageMetadataTable
+      Events:
+        GetImage:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ImageServiceApi
+            Path: /images/{image_id}
+            Method: GET
+      Tags:
+        Environment: !Ref Environment
+
+  # View Image (HTTP redirect)
+  ViewImageFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-view-image"
+      Description: Redirect to image URL for direct viewing
+      CodeUri: src/
+      Handler: handlers.view_image.handler
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ImageBucket
+        - DynamoDBReadPolicy:
+            TableName: !Ref ImageMetadataTable
+      Events:
+        ViewImage:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ImageServiceApi
+            Path: /images/{image_id}/view
+            Method: GET
+      Tags:
+        Environment: !Ref Environment
+
+  # Download Image (HTTP redirect with Content-Disposition)
+  DownloadImageFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-download-image"
+      Description: Redirect to image URL with download header
+      CodeUri: src/
+      Handler: handlers.download_image.handler
+      Policies:
+        - S3ReadPolicy:
+            BucketName: !Ref ImageBucket
+        - DynamoDBReadPolicy:
+            TableName: !Ref ImageMetadataTable
+      Events:
+        DownloadImage:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ImageServiceApi
+            Path: /images/{image_id}/download
+            Method: GET
+      Tags:
+        Environment: !Ref Environment
+
+  # Delete Image
+  DeleteImageFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-delete-image"
+      Description: Delete image and its metadata
+      CodeUri: src/
+      Handler: handlers.delete_image.handler
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Ref ImageBucket
+        - DynamoDBCrudPolicy:
+            TableName: !Ref ImageMetadataTable
+      Events:
+        DeleteImage:
+          Type: Api
+          Properties:
+            RestApiId: !Ref ImageServiceApi
+            Path: /images/{image_id}
+            Method: DELETE
+      Tags:
+        Environment: !Ref Environment
+
+# ============================================================================
+# Outputs
+# ============================================================================
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub "https://${ImageServiceApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}/"
+    Export:
+      Name: !Sub "${AWS::StackName}-api-endpoint"
+
+  ImageBucketName:
+    Description: S3 bucket for image storage
+    Value: !Ref ImageBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-bucket-name"
+
+  ImageBucketArn:
+    Description: S3 bucket ARN
+    Value: !GetAtt ImageBucket.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-bucket-arn"
+
+  MetadataTableName:
+    Description: DynamoDB table for image metadata
+    Value: !Ref ImageMetadataTable
+    Export:
+      Name: !Sub "${AWS::StackName}-table-name"
+
+  MetadataTableArn:
+    Description: DynamoDB table ARN
+    Value: !GetAtt ImageMetadataTable.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-table-arn"
+
+  CloudFrontDomain:
+    Condition: IsCDNEnabled
+    Description: CloudFront distribution domain name
+    Value: !GetAtt CloudFrontDistribution.DomainName
+    Export:
+      Name: !Sub "${AWS::StackName}-cdn-domain"
+
+  CloudFrontDistributionId:
+    Condition: IsCDNEnabled
+    Description: CloudFront distribution ID
+    Value: !Ref CloudFrontDistribution
+    Export:
+      Name: !Sub "${AWS::StackName}-cdn-distribution-id"
+
+  ImageBaseUrl:
+    Description: Base URL for accessing images
+    Value: !If 
+      - IsCDNEnabled
+      - !Sub "https://${CloudFrontDistribution.DomainName}"
+      - !Sub "https://${ImageBucket}.s3.${AWS::Region}.amazonaws.com"
+    Export:
+      Name: !Sub "${AWS::StackName}-image-base-url"
+

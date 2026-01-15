@@ -1,0 +1,18 @@
+{
+  "body": null,
+  "isBase64Encoded": false,
+  "httpMethod": "GET",
+  "path": "/images",
+  "pathParameters": null,
+  "queryStringParameters": {
+    "user_id": "user-123",
+    "tags": "nature",
+    "limit": "10"
+  },
+  "headers": {},
+  "requestContext": {
+    "httpMethod": "GET",
+    "path": "/images"
+  }
+}
+

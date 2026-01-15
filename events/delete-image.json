@@ -1,0 +1,16 @@
+{
+  "body": null,
+  "isBase64Encoded": false,
+  "httpMethod": "DELETE",
+  "path": "/images/test-image-id",
+  "pathParameters": {
+    "image_id": "test-image-id"
+  },
+  "queryStringParameters": null,
+  "headers": {},
+  "requestContext": {
+    "httpMethod": "DELETE",
+    "path": "/images/{image_id}"
+  }
+}
+
